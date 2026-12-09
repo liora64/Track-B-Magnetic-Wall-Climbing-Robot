@@ -1,0 +1,4 @@
+﻿channel,dir,pwm_cmd,duration_ms,pulses,pps,note
+A,forward,50,1500,0,0.0,example_row_delete_me
+A,forward,255,1500,0,0.0,example_row_delete_me
+B,forward,255,1500,0,0.0,example_row_delete_me
