@@ -5,6 +5,7 @@
 #include <WebServer.h>
 
 #include "motor.h"
+#include "lift_motor.h"
 #include "motion.h"
 #include "encoder.h"
 #include "safety.h"
@@ -22,6 +23,9 @@ static WebServer server(80);
 static bool wifiReady = false;
 static bool controlArmed = false;
 static uint32_t controlSession = 0;
+// 浏览器控制动作序号：拒绝迟到的旧请求，防止旧方向/旧停止覆盖新方向。
+static uint32_t latestControlRequestSequence = 0;
+static bool haveControlRequestSequence = false;
 
 // =====================================================
 // 手机控制网页
@@ -121,6 +125,19 @@ input {
 </div>
 
 <div class="panel">
+    <h3>轭片升降控制</h3>
+    <div class="grid">
+        <div></div>
+        <button data-cmd="lift_up" style="background:#16845b;">轭片上升</button>
+        <div></div>
+        <div></div>
+        <button data-cmd="lift_down" style="background:#b36b16;">轭片下降</button>
+        <div></div>
+    </div>
+    <p>两台升降电机同步动作；按住运行，松开停止。</p>
+</div>
+
+<div class="panel">
     <h3>速度设置</h3>
 
     <input
@@ -157,163 +174,223 @@ input {
 <script>
 let heartbeatTimer = null;
 let activeCommand = null;
-let busy = false;
+let activeSession = null;
+let requestedCommand = null;
+let requestedSequence = 0;
+let controlSequence = 0;
+let controlSequenceReady = false;
+let sequenceSyncPromise = null;
+let controlStarting = false;
 let statusRequestInFlight = false;
+let stopRequestInFlight = false;
+let activePointerId = null;
+
+function nextControlSequence() {
+    controlSequence = (controlSequence + 1) >>> 0;
+    if (controlSequence === 0) controlSequence = 1;
+    return controlSequence;
+}
+
+async function syncControlSequence() {
+    if (controlSequenceReady) return;
+    if (!sequenceSyncPromise) {
+        sequenceSyncPromise = fetch("/api/control/sequence", { cache: "no-store" })
+            .then(async response => {
+                if (!response.ok) throw new Error("控制序号同步失败");
+                const value = Number((await response.text()).trim());
+                if (!Number.isFinite(value)) throw new Error("控制序号无效");
+                controlSequence = value >>> 0;
+                controlSequenceReady = true;
+            })
+            .catch(error => {
+                sequenceSyncPromise = null;
+                throw error;
+            });
+    }
+    await sequenceSyncPromise;
+}
+
+// 页面加载后提前同步控制序号，避免第一次按键才发起同步请求。
+const initialSequenceSync = syncControlSequence();
+initialSequenceSync.catch(error => console.log("控制序号预同步失败", error));
 
 async function postData(url, data = {}) {
     const body = new URLSearchParams(data);
-
     const response = await fetch(url, {
         cache: "no-store",
         method: "POST",
-        headers: {
-            "Content-Type":
-                "application/x-www-form-urlencoded"
-        },
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: body.toString()
     });
-
-    if (!response.ok) {
-        throw new Error("HTTP " + response.status);
-    }
-
+    if (!response.ok) throw new Error("HTTP " + response.status);
     return response;
 }
 
-// 发送心跳
-let activeSession = null;
-
-async function sendHeartbeat() {
-    if (activeSession === null) throw new Error("控制会话已失效");
-    await postData("/api/heartbeat", { session: activeSession });
-}
-
-// 停止运动
-async function stopMotion() {
-    activeCommand = null;
-    activeSession = null;
-
+function clearHeartbeat() {
     if (heartbeatTimer !== null) {
-        clearInterval(heartbeatTimer);
+        clearTimeout(heartbeatTimer);
         heartbeatTimer = null;
     }
-
-    try {
-        await postData("/api/stop");
-    } catch (error) {
-        console.log("停止请求失败", error);
-    }
 }
 
-// 开始运动
-async function startMotion(command) {
-    if (busy || activeCommand !== null) {
+// 每个控制动作携带序号；旧心跳即使迟到，也不能影响新控制动作。
+async function heartbeatLoop(session, sequence) {
+    if (activeSession !== session || requestedSequence !== sequence || requestedCommand === null) return;
+    try {
+        await postData("/api/heartbeat", { session: session, seq: sequence });
+    } catch (error) {
+        console.log("心跳失败，执行停车", error);
+        if (activeSession === session && requestedSequence === sequence) stopMotion();
         return;
     }
-
-    busy = true;
-    activeCommand = command;
-
-    try {
-        // 每次按下方向键都建立新控制会话，防止旧请求在停止后继续生效
-        const armResponse = await postData("/api/arm");
-        const sessionText = await armResponse.text();
-        activeSession = sessionText;
-
-        if (activeCommand !== command) {
-            await stopMotion();
-            return;
-        }
-
-        await sendHeartbeat();
-
-        if (activeCommand !== command) {
-            await stopMotion();
-            return;
-        }
-
-        await postData("/api/command", {
-            cmd: command,
-            speed: document.getElementById("speed").value,
-            session: activeSession
-        });
-
-        if (activeCommand !== command) {
-            return;
-        }
-
-        heartbeatTimer = setInterval(() => {
-            sendHeartbeat().catch(() => {
-                stopMotion();
-            });
-        }, 150);
-
-    } catch (error) {
-        console.log("运动请求失败", error);
-        await stopMotion();
-    } finally {
-        busy = false;
+    if (activeSession === session && requestedSequence === sequence && requestedCommand !== null) {
+        heartbeatTimer = setTimeout(() => heartbeatLoop(session, sequence), 180);
     }
 }
 
-// 方向按钮：按住开始，松开停止
-document.querySelectorAll("[data-cmd]").forEach(button => {
+// 停车动作也使用更大的序号，迟到的旧运动请求不能覆盖停车。
+async function stopMotion() {
+    requestedCommand = null;
+    activeCommand = null;
+    activeSession = null;
+    clearHeartbeat();
+    stopRequestInFlight = true;
+    try {
+        await syncControlSequence();
+        const sequence = nextControlSequence();
+        requestedSequence = sequence;
+        await postData("/api/stop", { seq: sequence });
+    } catch (error) {
+        console.log("停止请求失败；ESP32 通信超时保护仍会停车", error);
+    } finally {
+        stopRequestInFlight = false;
+        // 停车请求完成后再读取状态，避免状态查询与停车请求争用。
+        updateStatus();
+    }
+}
 
+async function startMotion(command, sequence = null) {
+    if (sequence === null) {
+        if (!controlStarting && activeSession !== null && activeCommand === command) return;
+        requestedCommand = command;
+        try {
+            await syncControlSequence();
+        } catch (error) {
+            console.log("无法同步控制序号", error);
+            return;
+        }
+        // 等待同步期间若用户已经松开或改按其他方向，不执行旧动作。
+        if (requestedCommand !== command) return;
+        sequence = nextControlSequence();
+        requestedSequence = sequence;
+    }
+    if (controlStarting) return;
+    if (requestedSequence !== sequence || requestedCommand !== command) return;
+
+    if (activeSession !== null) {
+        activeSession = null;
+        activeCommand = null;
+        clearHeartbeat();
+    }
+
+    controlStarting = true;
+    try {
+        // 单次请求完成：建立会话、刷新安全心跳并执行最新动作。
+        // 避免原先 arm -> heartbeat -> command 三次往返造成的启动延迟。
+        const controlResponse = await postData("/api/control", {
+            cmd: command,
+            speed: document.getElementById("speed").value,
+            seq: sequence
+        });
+        if (requestedSequence !== sequence || requestedCommand !== command) return;
+
+        // 控制接口直接返回会话编号，不再额外请求一次。
+        const session = (await controlResponse.text()).trim();
+        if (requestedSequence !== sequence || requestedCommand !== command) return;
+        if (!session) throw new Error("控制会话建立失败");
+        activeSession = session;
+        activeCommand = command;
+        heartbeatLoop(session, sequence);
+    } catch (error) {
+        console.log("运动请求失败", error);
+        if (requestedSequence === sequence && requestedCommand === command) {
+            requestedCommand = null;
+            activeCommand = null;
+            activeSession = null;
+            clearHeartbeat();
+            // 失败时仅发送当前序号的停车，避免旧失败处理停止后来的新动作。
+            try {
+                await syncControlSequence();
+                const stopSequence = nextControlSequence();
+                requestedSequence = stopSequence;
+                await postData("/api/stop", { seq: stopSequence });
+            } catch (_) {}
+        }
+    } finally {
+        controlStarting = false;
+        if (requestedCommand !== null && activeCommand !== requestedCommand) {
+            startMotion(requestedCommand, requestedSequence);
+        }
+    }
+}
+
+// 方向按钮：按下运动，松开停车；只响应当前按下的触点释放。
+document.querySelectorAll("[data-cmd]").forEach(button => {
     button.addEventListener("pointerdown", event => {
         event.preventDefault();
-
-        // 捕获当前指针：移出按钮后，松开事件仍会送回该按钮
-        if (button.setPointerCapture) {
-            button.setPointerCapture(event.pointerId);
-        }
-
+        activePointerId = event.pointerId;
+        if (button.setPointerCapture) button.setPointerCapture(event.pointerId);
         startMotion(button.dataset.cmd);
     });
 
     button.addEventListener("pointerup", event => {
         event.preventDefault();
-        stopMotion();
+        if (activePointerId === event.pointerId) {
+            activePointerId = null;
+            stopMotion();
+        }
     });
 
-    button.addEventListener("pointercancel", stopMotion);
+    button.addEventListener("pointercancel", event => {
+        if (activePointerId === event.pointerId) {
+            activePointerId = null;
+            stopMotion();
+        }
+    });
 });
 
-// 停止按钮
-document.getElementById("stopButton")
-    .addEventListener("click", stopMotion);
-
-// 页面失去焦点时停车
-window.addEventListener("blur", stopMotion);
-
+document.getElementById("stopButton").addEventListener("click", () => {
+    activePointerId = null;
+    stopMotion();
+});
+window.addEventListener("blur", () => {
+    activePointerId = null;
+    stopMotion();
+});
 document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+        activePointerId = null;
         stopMotion();
     }
 });
 
-// 速度设置
 const speedSlider = document.getElementById("speed");
-
 speedSlider.addEventListener("input", () => {
-    document.getElementById("speedValue").textContent =
-        speedSlider.value;
+    document.getElementById("speedValue").textContent = speedSlider.value;
 });
 
-// 状态刷新
+// 状态仅在完全空闲时读取。按住运动、建立控制会话、心跳维持或停车请求期间，
+// 不发送状态 HTTP 请求，避免与实时控制/心跳争用 ESP32 的同步 WebServer。
 async function updateStatus() {
-    if (statusRequestInFlight) return;
+    if (statusRequestInFlight || controlStarting || stopRequestInFlight ||
+        requestedCommand !== null || activeSession !== null) return;
     statusRequestInFlight = true;
     try {
         const response = await fetch("/api/status", { cache: "no-store" });
         if (!response.ok) throw new Error("HTTP " + response.status);
         const data = await response.json();
-
-        document.getElementById("wifi").textContent =
-            data.wifi ? "热点运行中" : "热点异常";
-
-        document.getElementById("safety").textContent =
-            data.safe ? "心跳有效，可接收运动指令" : "安全锁定 / 等待心跳";
-
+        document.getElementById("wifi").textContent = data.wifi ? "热点运行中" : "热点异常";
+        document.getElementById("safety").textContent = data.safe ? "心跳有效，可接收运动指令" : "安全锁定 / 等待心跳";
         document.getElementById("mission").textContent = data.mission;
         document.getElementById("resetEncoderButton").disabled = data.armed || data.leftPwm !== 0 || data.rightPwm !== 0;
         document.getElementById("armed").textContent = data.armed ? "有效" : "未建立 / 已失效";
@@ -322,7 +399,6 @@ async function updateStatus() {
         document.getElementById("leftCount").textContent = data.left;
         document.getElementById("rightCount").textContent = data.right;
         document.getElementById("clients").textContent = data.clients;
-
     } catch (error) {
         document.getElementById("wifi").textContent = "状态读取失败";
         document.getElementById("safety").textContent = "状态未知；请停止操作";
@@ -331,19 +407,18 @@ async function updateStatus() {
     }
 }
 
-document.getElementById("resetEncoderButton")
-    .addEventListener("click", async () => {
-        try {
-            await postData("/api/encoder/reset");
-            await updateStatus();
-        } catch (error) {
-            console.log("编码器清零失败", error);
-        }
-    });
+document.getElementById("resetEncoderButton").addEventListener("click", async () => {
+    try {
+        await postData("/api/encoder/reset");
+        await updateStatus();
+    } catch (error) {
+        console.log("编码器清零失败", error);
+    }
+});
 
-setInterval(updateStatus, 500);
+// 空闲时每 2.5 秒刷新一次；运动期间由 updateStatus 的门控完全暂停。
+setInterval(updateStatus, 2500);
 updateStatus();
-
 </script>
 
 </body>
@@ -356,6 +431,37 @@ static void invalidateControlSession() {
     ++controlSession;
     if (controlSession == 0) controlSession = 1;
     safetyStop();
+}
+
+// 解析控制序号。序号采用 uint32_t，允许自然回绕。
+static bool readControlSequence(uint32_t &sequence) {
+    if (!server.hasArg("seq")) return false;
+    String value = server.arg("seq");
+    if (value.length() == 0) return false;
+    for (size_t i = 0; i < value.length(); ++i) {
+        if (value[i] < '0' || value[i] > '9') return false;
+    }
+    sequence = (uint32_t)strtoul(value.c_str(), nullptr, 10);
+    return sequence != 0;
+}
+
+// 新的按键/停车动作必须使用比之前更新的序号。
+static bool acceptNewControlSequence() {
+    uint32_t sequence = 0;
+    if (!readControlSequence(sequence)) return false;
+    if (haveControlRequestSequence && (int32_t)(sequence - latestControlRequestSequence) <= 0) {
+        return false;
+    }
+    latestControlRequestSequence = sequence;
+    haveControlRequestSequence = true;
+    return true;
+}
+
+// 心跳和运动指令只能属于当前最新动作。
+static bool requestHasCurrentControlSequence() {
+    uint32_t sequence = 0;
+    return haveControlRequestSequence && readControlSequence(sequence) &&
+           sequence == latestControlRequestSequence;
 }
 
 // =====================================================
@@ -415,6 +521,11 @@ static void handleStatus() {
     );
 }
 
+// 返回 ESP32 当前控制序号，网页刷新后可继续使用递增序号。
+static void handleControlSequence() {
+    server.send(200, "text/plain", String(latestControlRequestSequence));
+}
+
 // =====================================================
 // 编码器计数清零接口
 // =====================================================
@@ -434,7 +545,76 @@ static void handleEncoderReset() {
 // 新控制会话接口：只有用户重新按下方向键才可解除停止锁
 // =====================================================
 
+static void handleControl() {
+    if (!acceptNewControlSequence()) {
+        server.send(409, "text/plain", "Stale control action");
+        return;
+    }
+    if (!server.hasArg("cmd")) {
+        safetyStop();
+        controlArmed = false;
+        server.send(400, "text/plain", "Missing command");
+        return;
+    }
+    String command = server.arg("cmd");
+    if (command != "forward" && command != "backward" &&
+        command != "left" && command != "right" &&
+        command != "lift_up" && command != "lift_down") {
+        safetyStop();
+        controlArmed = false;
+        server.send(400, "text/plain", "Unknown command");
+        return;
+    }
+    int speed = motionGetSpeed();
+    if (server.hasArg("speed")) {
+        String value = server.arg("speed");
+        if (value.length() == 0) {
+            safetyStop(); controlArmed = false;
+            server.send(400, "text/plain", "Invalid speed"); return;
+        }
+        for (size_t i = 0; i < value.length(); ++i) {
+            if (value[i] < '0' || value[i] > '9') {
+                safetyStop(); controlArmed = false;
+                server.send(400, "text/plain", "Invalid speed"); return;
+            }
+        }
+        speed = value.toInt();
+    }
+    if (speed < 0 || speed > 255) {
+        safetyStop(); controlArmed = false;
+        server.send(400, "text/plain", "Invalid speed"); return;
+    }
+
+    // 新动作原子切换：先停旧动作，再更新会话和心跳，最后执行新动作。
+    safetyStop();
+    ++controlSession;
+    if (controlSession == 0) controlSession = 1;
+    controlArmed = true;
+    safetyHeartbeat();
+
+    if (command == "lift_up") {
+        liftMotorUp();
+    } else if (command == "lift_down") {
+        liftMotorDown();
+    } else {
+        liftMotorStop();
+        motionSetSpeed(speed);
+        motorSetStandby(true);
+        if (command == "forward") motionForward();
+        else if (command == "backward") motionBackward();
+        else if (command == "left") motionTurnLeft();
+        else if (command == "right") motionTurnRight();
+    }
+    server.send(200, "text/plain", String(controlSession));
+}
+
+
 static void handleArm() {
+    if (!acceptNewControlSequence()) {
+        server.send(409, "text/plain", "Stale control action");
+        return;
+    }
+
     // 新会话开始前先确保电机处于停止状态
     safetyStop();
     controlSession++;
@@ -456,7 +636,12 @@ static bool requestHasCurrentSession() {
 
 static void handleHeartbeat() {
 
-    if (!requestHasCurrentSession() || safetyIsTimedOut()) {
+    // 迟到的旧心跳只拒绝，不得让它关闭当前的新控制会话。
+    if (!requestHasCurrentControlSequence() || !requestHasCurrentSession()) {
+        server.send(409, "text/plain", "Stale heartbeat");
+        return;
+    }
+    if (safetyIsTimedOut()) {
         invalidateControlSession();
         server.send(409, "text/plain", "Control session expired; press a direction again");
         return;
@@ -476,14 +661,14 @@ static void handleHeartbeat() {
 // =====================================================
 
 static void handleStop() {
+    // 迟到的旧停止请求不能停掉用户后来发出的新方向。
+    if (!acceptNewControlSequence()) {
+        server.send(409, "text/plain", "Stale stop request");
+        return;
+    }
 
     invalidateControlSession();
-
-    server.send(
-        200,
-        "text/plain",
-        "STOPPED"
-    );
+    server.send(200, "text/plain", "STOPPED");
 }
 
 // =====================================================
@@ -491,6 +676,12 @@ static void handleStop() {
 // =====================================================
 
 static void handleCommand() {
+
+    // 先检查动作序号；迟到的旧运动指令不能覆盖最新方向或停车。
+    if (!requestHasCurrentControlSequence()) {
+        server.send(409, "text/plain", "Stale command");
+        return;
+    }
 
     if (!server.hasArg("cmd")) {
         invalidateControlSession();
@@ -515,7 +706,8 @@ static void handleCommand() {
 
     // 先校验命令名称，任何无效请求都不能使能驱动器
     if (command != "forward" && command != "backward" &&
-        command != "left" && command != "right") {
+        command != "left" && command != "right" &&
+        command != "lift_up" && command != "lift_down") {
         invalidateControlSession();
         server.send(400, "text/plain", "Unknown command; control stopped");
         return;
@@ -545,9 +737,22 @@ static void handleCommand() {
         return;
     }
 
+    // 升降电机由第二块 TB6612FNG 控制；其 PWM/STBY 已固定接 3.3V。
+    // 不改变行走电机速度或方向状态。
+    if (command == "lift_up") {
+        liftMotorUp();
+        server.send(200, "text/plain", "LIFT UP OK");
+        return;
+    }
+    if (command == "lift_down") {
+        liftMotorDown();
+        server.send(200, "text/plain", "LIFT DOWN OK");
+        return;
+    }
+
     motionSetSpeed(speed);
 
-    // 所有参数校验通过后才使能驱动器
+    // 所有参数校验通过后才使能行走电机驱动器
     motorSetStandby(true);
 
     if (command == "forward") {
@@ -600,6 +805,9 @@ bool wifiControlBegin() {
     });
 
     // API 接口
+    server.on("/api/control/sequence", HTTP_GET, handleControlSequence);
+    server.on("/api/control", HTTP_POST, handleControl);
+
     server.on(
         "/api/arm",
         HTTP_POST,

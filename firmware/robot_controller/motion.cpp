@@ -52,14 +52,15 @@ void motionBackward() {
     motorSetSpeeds(-defaultSpeed, -defaultSpeed);
 }
 
-// 左转：左轮反转，右轮正转
+// 按当前实车反馈修正转向映射：左转、右转与旧版本相反。
+// 不改变左右轮 GPIO、驱动接线或前进/后退映射。
 void motionTurnLeft() {
-    motorSetSpeeds(-defaultSpeed, defaultSpeed);
+    motorSetSpeeds(defaultSpeed, -defaultSpeed);
 }
 
-// 右转：左轮正转，右轮反转
+// 右转：左轮反转，右轮正转
 void motionTurnRight() {
-    motorSetSpeeds(defaultSpeed, -defaultSpeed);
+    motorSetSpeeds(-defaultSpeed, defaultSpeed);
 }
 
 // 独立控制左右轮

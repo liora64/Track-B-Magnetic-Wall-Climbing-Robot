@@ -230,3 +230,6 @@ __marimo__/
 Thumbs.db
 .DS_Store
 desktop.ini
+
+# VS Code 本机配置（includePath 含个人路径，不入库）
+.vscode/

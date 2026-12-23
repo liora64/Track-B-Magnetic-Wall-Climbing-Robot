@@ -2,6 +2,7 @@
 #include "safety.h"
 #include "motor.h"
 #include "motion.h"
+#include "lift_motor.h"
 
 // 最近一次心跳时间
 static uint32_t lastHeartbeatTime = 0;
@@ -21,6 +22,7 @@ bool safetyBegin() {
 
     // 启动时立即停止电机
     motionStop();
+    liftMotorStop();
 
     // 关闭 TB6612FNG 输出
     motorSetStandby(false);
@@ -73,6 +75,7 @@ void safetyUpdate() {
 
             // 停止两侧电机
             motionStop();
+            liftMotorStop();
 
             // 关闭驱动器
             motorSetStandby(false);
@@ -86,6 +89,7 @@ void safetyUpdate() {
 void safetyStop() {
 
     motionStop();
+    liftMotorStop();
 
     // 关闭驱动器
     motorSetStandby(false);
